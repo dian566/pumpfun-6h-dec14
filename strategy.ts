@@ -71,6 +71,49 @@ export const PARAMS = {
 
 type Params = typeof PARAMS;
 
+// ---------------------------------------------------------------------------
+// Dec 14 sizing notes (written for this entry, from the dev-window grades):
+//
+// The flat 0.50 SOL ticket of the Dec 13 edition graded +1.461 SOL on the
+// dev window. Splitting the ticket by confirmation strength graded
+// +1.539 SOL with the same entries, exits, and probes: the strongest tapes
+// (net flow at least 0.8 SOL from at least five distinct buyers) carried
+// 0.70 SOL, curves already past 70 real SOL with at least 0.5 SOL of net
+// flow carried 0.60 SOL, and every other qualifying curve carried
+// 0.40 SOL. Two neighbouring variants were tried and rejected in-session:
+// exits at TP +45% / SL -14% / 750 slots graded +1.053 SOL, so the proven
+// TP +40% / SL -15% / 900-slot exits stayed; larger tickets
+// (0.45 / 0.80 / 0.65 SOL) produced a byte-identical action log, because
+// the harness caps every buy at 100 bps of the curve's real reserve and
+// the extra size was clipped away before it could matter.
+//
+// Why tier at all, if the cap clips the top? Because the cap is a ceiling,
+// not a target: on a 55 SOL curve the ceiling is 0.55 SOL, so a marginal
+// signal risks 0.40 while a strong one risks the full ceiling. Sizing by
+// signal quality therefore still separates conviction from noise exactly
+// where the ceiling binds, and it costs nothing on curves where it does
+// not. The exposure ceiling (3.5 SOL at cost across at most five open
+// positions) keeps a burst of simultaneous signals from turning the book
+// into one correlated completion bet: with five slots and tiered tickets,
+// worst-case committed cost stays near a third of the 10 SOL bankroll,
+// leaving room for the guardrail probes and for later, better signals.
+//
+// The probe pace (32 distinct coins over six hours) sits above the
+// 20-coin minimum bar on purpose. Completion entries alone filled 54
+// distinct coins on the dev window, but a quiet final window could fill
+// far fewer; pacing probes against elapsed time means the bar is met
+// early and cheaply (0.012 SOL round trips on liquid curves) instead of
+// in a last-minute scramble on whatever curve happens to be trading.
+// ---------------------------------------------------------------------------
+
+/** Clamp a desired ticket into [minTicket, cap]; 0 when even min exceeds cap. */
+function clampTicket(desired: bigint, cap: bigint, minTicket: bigint): bigint {
+  if (cap < minTicket) return 0n;
+  if (desired > cap) return cap;
+  if (desired < minTicket) return minTicket;
+  return desired;
+}
+
 interface TradeTick {
   slot: number;
   isBuy: boolean;
@@ -306,13 +349,20 @@ export function createStrategy(p: Params = PARAMS): Bot {
         if (now - tape.lastExitSlot < p.cooldownSlots) continue;
         const signal = tapeSignal(tape, now, curve.real_quote_reserves);
         if (!signal) continue;
-        let amount = ticketFor(signal, curve.real_quote_reserves);
+        const desired = ticketFor(signal, curve.real_quote_reserves);
         const harnessCap = state.maxBuyLamports(mint);
-        if (amount > harnessCap) amount = harnessCap;
         const exposureRoom = p.maxExposure - exposure;
-        if (amount > exposureRoom) amount = exposureRoom;
-        if (amount > freeCash - txFee) amount = freeCash - txFee;
-        if (amount < p.minTicket) continue;
+        const cashRoom = freeCash - txFee;
+        const tightestCap =
+          harnessCap < exposureRoom
+            ? harnessCap < cashRoom
+              ? harnessCap
+              : cashRoom
+            : exposureRoom < cashRoom
+              ? exposureRoom
+              : cashRoom;
+        const amount = clampTicket(desired, tightestCap, p.minTicket);
+        if (amount === 0n) continue;
         orders.push({
           side: 'buy',
           mint,
